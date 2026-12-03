@@ -1,11 +1,13 @@
 """Live runner: webcam -> loop -> fullscreen OpenCV window.
 
-    uv run python scripts/live.py                       # simulated room
+    uv run python scripts/live.py                       # simulated room, played on the speakers
+    uv run python scripts/live.py --mute                # simulated room, silent
     uv run python scripts/live.py --physical            # real speaker + mic
     uv run python scripts/live.py --list-devices
     uv run python scripts/live.py --codec fm --blend motion --fullscreen
+    uv run python scripts/live.py --physical --color --blend motion --codec ofdm  # RGB through color_codecs
 
-Keys:  q/Esc quit | 1-4 codec | b cycle blend | +/- feedback | c CRT | f fullscreen
+Keys:  q/Esc quit | 1-5 codec (1-4 with --color) | b cycle blend | +/- feedback | c CRT | f fullscreen
 """
 import argparse
 import time
@@ -13,11 +15,57 @@ import time
 import cv2
 import numpy as np
 
-from loopdsp import LoopConfig, blend, codecs
+from loopdsp import LoopConfig, blend, color_codecs, img_codecs
 from loopdsp.channel import PhysicalRoom, SimulatedRoom
 from loopdsp.loop import make_state, step
 
 WIN = "av-feedback-loop"
+
+
+class SpeakerMonitor:
+    """Plays the loop's audio on the speakers when the room is simulated.
+
+    SimulatedRoom is just math, so without this nothing is heard. An OutputStream
+    callback (PortAudio's thread) drains a play queue; play() appends a frame, then
+    waits until at most `lead` samples are still queued. That lets the sound card's
+    clock pace the loop (as PhysicalRoom does): the queue never runs dry (gaps) or
+    grows (latency creeping up), which time.sleep alone can't guarantee.
+
+    Parameters
+    ----------
+    fs : sample rate, Hz
+    lead : samples kept queued ahead of the speaker (one frame = 1 frame of latency)
+    device : sounddevice output device index (None = system default)
+    """
+
+    def __init__(self, fs: int, lead: int, device=None):
+        import threading
+
+        import sounddevice as sd  # imported here so --mute runs without PortAudio
+
+        self.lead = lead
+        self._queue = np.zeros(0, dtype=np.float32)
+        self._cv = threading.Condition()
+        self.stream = sd.OutputStream(samplerate=fs, channels=1, dtype="float32",
+                                      device=device, callback=self._callback)
+        self.stream.start()
+
+    def _callback(self, outdata, frames, time, status):
+        with self._cv:
+            n = min(frames, len(self._queue))
+            outdata[:n, 0] = self._queue[:n]
+            outdata[n:, 0] = 0.0          # ran dry: play silence
+            self._queue = self._queue[n:]
+            self._cv.notify()
+
+    def play(self, audio: np.ndarray):
+        with self._cv:
+            self._queue = np.concatenate([self._queue, audio.astype(np.float32)])
+            self._cv.wait_for(lambda: len(self._queue) <= self.lead, timeout=1.0)
+
+    def close(self):
+        self.stream.stop()
+        self.stream.close()
 
 # Convert webcam frame to grayscale float32 in [0, 1] and downsample to loop shape
 def camera_to_gray(frame_bgr, shape):
@@ -26,26 +74,45 @@ def camera_to_gray(frame_bgr, shape):
     small = cv2.resize(gray, (shape[1], shape[0]), interpolation=cv2.INTER_AREA)
     return small.astype(np.float32) / 255.0
 
-# CRT effect: Bicubic upscale + phosphor glow + scanlines + vignette + green tint
+# Same for color: OpenCV frames are BGR, the codecs expect RGB in [0, 1], shape (H, W, 3)
+def camera_to_rgb(frame_bgr, shape):
+    rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    small = cv2.resize(rgb, (shape[1], shape[0]), interpolation=cv2.INTER_AREA)
+    return small.astype(np.float32) / 255.0
+
+# CRT effect: Bicubic upscale + phosphor glow + scanlines + vignette
+# Grayscale gets a green phosphor tint; color (H, W, 3) keeps its own colors
 def crt(img, out_w, out_h):
     big = cv2.resize(img, (out_w, out_h), interpolation=cv2.INTER_CUBIC)
     line_px = out_h / img.shape[0]
     glow = cv2.GaussianBlur(big, (0, 0), line_px * 0.8)
     big = np.clip(0.75 * big + 0.45 * glow, 0, 1)
     rows = np.arange(out_h)
-    big *= (0.75 + 0.25 * np.cos(np.pi * rows / line_px) ** 2)[:, None]
+    scanlines = (0.75 + 0.25 * np.cos(np.pi * rows / line_px) ** 2)[:, None]
     yy, xx = np.mgrid[-1:1:out_h * 1j, -1:1:out_w * 1j]
-    big *= np.clip(1.1 - 0.35 * (xx ** 2 + yy ** 2), 0, 1)
+    vignette = np.clip(1.1 - 0.35 * (xx ** 2 + yy ** 2), 0, 1)
+    if big.ndim == 3:   # extra channel axis so the (H, W) masks broadcast over R, G, B
+        scanlines, vignette = scanlines[..., None], vignette[..., None]
+    big = big * scanlines * vignette
+    if big.ndim == 3:
+        return (big[..., ::-1] * 255).astype(np.uint8)                     # RGB -> BGR
     return (np.dstack([big * 0.8, big, big * 0.85]) * 255).astype(np.uint8)  # BGR
+
+# Plain blocky upscale (CRT off), as a BGR uint8 frame for imshow
+def plain(img, out_w, out_h):
+    big = (cv2.resize(img, (out_w, out_h), interpolation=cv2.INTER_NEAREST) * 255).astype(np.uint8)
+    return cv2.cvtColor(big, cv2.COLOR_RGB2BGR if big.ndim == 3 else cv2.COLOR_GRAY2BGR)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--codec", default="raster", choices=list(codecs.CODECS))
+    p.add_argument("--codec", default="raster", choices=list(img_codecs.CODECS))
     p.add_argument("--blend", default="crossfade", choices=list(blend.BLENDS))
+    p.add_argument("--color", action="store_true", help="RGB loop (color_codecs)")
     p.add_argument("--camera", type=int, default=2) # set this to webcam index
     p.add_argument("--physical", action="store_true", help="real speaker + mic")
+    p.add_argument("--mute", action="store_true", help="simulated room: don't play the audio")
     p.add_argument("--device", type=int, help="sounddevice device index")
     p.add_argument("--list-devices", action="store_true") # use to find the right device index
     p.add_argument("--fullscreen", action="store_true")
@@ -55,10 +122,15 @@ def main():
         import sounddevice as sd
         print(sd.query_devices())
         return
+    if a.color and a.codec not in color_codecs.COLOR_CODECS:
+        p.error(f"--codec {a.codec} has no color version; "
+                f"choose from {list(color_codecs.COLOR_CODECS)}")
 
-    cfg = LoopConfig(codec=a.codec, blend=a.blend)
+    cfg = LoopConfig(codec=a.codec, blend=a.blend, color=a.color)
     room = PhysicalRoom(cfg.fs, a.device) if a.physical else SimulatedRoom(cfg.fs)
     state = make_state(cfg, room)
+    # PhysicalRoom already plays through the speaker; the simulation needs its own output
+    monitor = None if a.physical or a.mute else SpeakerMonitor(cfg.fs, cfg.frame_len, a.device)
 
     cap = cv2.VideoCapture(a.camera)
     if not cap.isOpened():
@@ -67,7 +139,8 @@ def main():
     if a.fullscreen:
         cv2.setWindowProperty(WIN, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
 
-    codec_names, blend_names = list(codecs.CODECS), list(blend.BLENDS)
+    codec_names, blend_names = list(cfg.codecs), list(blend.BLENDS)
+    camera_to_image = camera_to_rgb if cfg.color else camera_to_gray
     use_crt, frame_dt = True, 1.0 / cfg.fps
     print(f"{cfg.shape[1]}x{cfg.shape[0]} @ {cfg.fps} fps, {cfg.frame_len} samples/frame")
 
@@ -75,14 +148,15 @@ def main():
         while True:
             t0 = time.perf_counter()
             ok, frame = cap.read()
-            live = camera_to_gray(frame, cfg.shape) if ok else None
-            _, decoded, state = step(state, live)    # PhysicalRoom blocks ~1 frame: sets the pace
+            live = camera_to_image(frame, cfg.shape) if ok else None
+            audio_out, _, state = step(state, live)    # PhysicalRoom blocks ~1 frame: sets the pace
+            if monitor is not None:
+                monitor.play(audio_out)                # blocks ~1 frame: the sound card sets the pace
 
             show = state.last_mixed
-            view = crt(show, 960, 720) if use_crt else cv2.cvtColor(
-                (cv2.resize(show, (960, 720), interpolation=cv2.INTER_NEAREST) * 255
-                 ).astype(np.uint8), cv2.COLOR_GRAY2BGR)
-            cv2.putText(view, f"{cfg.codec} | {cfg.blend} | fb {cfg.feedback:.2f}",
+            view = crt(show, 960, 720) if use_crt else plain(show, 960, 720)
+            mode = "color" if cfg.color else "gray"
+            cv2.putText(view, f"{cfg.codec} ({mode}) | {cfg.blend} | fb {cfg.feedback:.2f}",
                         (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 255, 200), 1)
             cv2.imshow(WIN, view)
 
@@ -104,11 +178,13 @@ def main():
                 cv2.setWindowProperty(WIN, cv2.WND_PROP_FULLSCREEN,
                                       cv2.WINDOW_NORMAL if full else cv2.WINDOW_FULLSCREEN)
 
-            if not a.physical:   # the simulation has no clock of its own
+            if not a.physical and monitor is None:   # muted simulation has no clock of its own
                 time.sleep(max(0.0, frame_dt - (time.perf_counter() - t0)))
     finally:
         if a.physical:
             room.close()
+        if monitor is not None:
+            monitor.close()
         cap.release()
         cv2.destroyAllWindows()
 

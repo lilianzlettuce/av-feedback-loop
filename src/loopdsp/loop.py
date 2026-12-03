@@ -17,15 +17,17 @@ import numpy as np
 
 from . import blend as _blend
 from . import channel as _channel
-from . import codecs as _codecs
+from . import color_codecs as _color_codecs
+from . import img_codecs as _codecs
 
 
 @dataclass
 class LoopConfig:
     fs: int = 48000
     fps: float = 10.0
-    shape: tuple[int, int] = (75, 64)    # (H, W) -> 3072 px
-    codec: str = "raster"                # key in codecs.CODECS
+    shape: tuple[int, int] = (64, 75)    # (H, W) -> 3072 px
+    codec: str = "raster"                # key in img_codecs.CODECS (or color_codecs.COLOR_CODECS)
+    color: bool = False                  # True -> RGB images (H, W, 3) via color_codecs
     blend: str = "crossfade"             # key in blend.BLENDS
     feedback: float = 0.85
     decay: float = 0.995                 # gain on the loop path each generation
@@ -39,6 +41,14 @@ class LoopConfig:
     @property
     def payload_len(self) -> int:        # samples left for the image
         return self.frame_len - int(self.fs * self.sync_ms / 1000)
+
+    @property
+    def image_shape(self) -> tuple:      # (H, W) grayscale or (H, W, 3) color
+        return (*self.shape, 3) if self.color else self.shape
+
+    @property
+    def codecs(self) -> dict:            # registry for the current mode (name -> (encode, decode))
+        return _color_codecs.COLOR_CODECS if self.color else _codecs.CODECS
 
 
 @dataclass
@@ -69,13 +79,16 @@ frame or two, while the aligner fills its buffer.
 """
 def step(state: LoopState, live_frame: np.ndarray | None):
     cfg = state.cfg
-    encode, decode = _codecs.CODECS[cfg.codec]
+    if cfg.codec not in cfg.codecs:
+        mode = "color" if cfg.color else "grayscale"
+        raise KeyError(f"no {mode} codec {cfg.codec!r}; choose from {list(cfg.codecs)}")
+    encode, decode = cfg.codecs[cfg.codec]
 
-    # combine inputs
+    # combine inputs (blends are per-pixel math, so they work on (H, W, 3) unchanged)
     if state.decoded is None:
-        mixed = live_frame if live_frame is not None else np.zeros(cfg.shape, np.float32)
+        mixed = live_frame if live_frame is not None else np.zeros(cfg.image_shape, np.float32)
     else:
-        cam = live_frame if live_frame is not None else np.zeros(cfg.shape, np.float32)
+        cam = live_frame if live_frame is not None else np.zeros(cfg.image_shape, np.float32)
         loop_img = state.decoded * cfg.decay
         mixed = _blend.BLENDS[cfg.blend](cam, loop_img, cfg.feedback, state.blend_state)
     mixed = np.clip(mixed, 0, 1).astype(np.float32)
@@ -86,7 +99,7 @@ def step(state: LoopState, live_frame: np.ndarray | None):
     # through the room
     audio_in = state.room.process(audio_out)
 
-    # find frames, audio -> image
+    # find frames, audio -> image (decode takes (H, W); color decoders add the 3 channels)
     for payload in state.aligner.push(audio_in):
         state.decoded = decode(payload, cfg.shape)
 
@@ -96,6 +109,7 @@ def step(state: LoopState, live_frame: np.ndarray | None):
 
 """Offline experiment: feed `image` as the camera for `camera_gens`
 generations (default: all of them), then turn the camera off.
+`image` is (H, W) grayscale, or (H, W, 3) RGB when cfg.color is True.
 
 Returns (frames, audio): frames[g] is the image that went *into* the room
 at generation g, and audio is the concatenated output stream.
