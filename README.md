@@ -9,7 +9,7 @@ A live image is encoded as sound, played into a room, re-recorded, decoded and m
 # install uv: https://docs.astral.sh/uv/
 curl -LsSf https://astral.sh/uv/install.sh | sh          # macOS / Linux
 
-# create .venv, install Python 3.13 + all deps + loopdsp, write uv.lock
+# create .venv, install Python (3.13 pinned in .python-version; >=3.12 supported) + all deps + loopdsp, write uv.lock
 uv sync
 ```
 
@@ -19,8 +19,15 @@ Commit `uv.lock` after the first `uv sync`, then can get identical versions with
 
 ## Defaults
 
-Sample rate: 48 kHz, Frame rate: 10 fps
-Per-generation compute time:
+Sample rate: 48 kHz, Frame rate: 10 fps (100 ms budget per frame)
+Per-generation compute time (`step()` with SimulatedRoom, 48x64, Apple Silicon laptop):
+
+| Codec       | ms / generation |
+| ----------- | --------------- |
+| raster      | ~8              |
+| fm          | ~7              |
+| dct         | ~7              |
+| spectrogram | ~26 (Griffin-Lim, 16 iterations) |
 
 Conversion methods:
 

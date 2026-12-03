@@ -214,17 +214,79 @@ class SimulatedRoom:
 class PhysicalRoom:
     """Real speaker and mic, with the same interface as SimulatedRoom.
 
-    First version: sounddevice.playrec plays and records each frame in one call.
-    Simple, but the stream restarts every frame, which leaves small gaps. When
-    that becomes a problem, switch to one continuous sd.Stream with a callback.
+    One continuous full-duplex sd.Stream runs for the room's whole life, so
+    there are no gaps between frames. The audio callback (PortAudio's thread)
+    drains a play queue to the speaker and appends mic samples to a record
+    queue; process() feeds the first and blocks on the second.
+
+    process(audio_out) queues the frame for playback, then waits until
+    len(audio_out) recorded samples are available and returns them. Because
+    the stream runs on the sound card's clock, this sets the loop's pace.
+
+    `prefill` samples of silence are queued before the first frame, so the
+    speaker always has that much audio in hand while the next generation is
+    being computed. Default: one frame (set on the first call). If a generation
+    takes longer than that, the speaker plays silence until the next frame
+    arrives (counted in `underruns`), and the FrameAligner re-locks on the
+    next sync pulse.
     """
 
-    def __init__(self, fs: int = FS, device=None):
+    def __init__(self, fs: int = FS, device=None, prefill: int | None = None,
+                 blocksize: int = 0):
+        import threading
+
         import sounddevice as sd  # imported here so offline use doesn't need PortAudio
 
         self.sd, self.fs, self.device = sd, fs, device
+        self.prefill, self.blocksize = prefill, blocksize
+        self.stream = None
+        self.underruns = 0                 # callback blocks that ran out of audio to play
+        self.status_flags = 0              # PortAudio over/underflow reports
+        self._play = np.zeros(0, dtype=np.float32)
+        self._rec = np.zeros(0, dtype=np.float32)
+        self._cv = threading.Condition()
+
+    def _callback(self, indata, outdata, frames, time, status):
+        if status:
+            self.status_flags += 1
+        with self._cv:
+            n = min(frames, len(self._play))
+            outdata[:n, 0] = self._play[:n]
+            outdata[n:, 0] = 0.0
+            if n < frames:
+                self.underruns += 1
+            self._play = self._play[n:]
+            self._rec = np.concatenate([self._rec, indata[:, 0]])
+            self._cv.notify()
+
+    def start(self, prefill: int):
+        with self._cv:
+            self._play = np.zeros(prefill, dtype=np.float32)
+            self._rec = np.zeros(0, dtype=np.float32)
+        self.stream = self.sd.Stream(samplerate=self.fs, channels=1, dtype="float32",
+                                     device=self.device, blocksize=self.blocksize,
+                                     callback=self._callback)
+        self.stream.start()
+
+    def close(self):
+        if self.stream is not None:
+            self.stream.stop()
+            self.stream.close()
+            self.stream = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
     def process(self, audio_out: np.ndarray) -> np.ndarray:
-        rec = self.sd.playrec(audio_out.astype(np.float32), samplerate=self.fs,
-                              channels=1, device=self.device, blocking=True)
-        return rec[:, 0].astype(np.float32)
+        n = len(audio_out)
+        if self.stream is None:
+            self.start(n if self.prefill is None else self.prefill)
+        with self._cv:
+            self._play = np.concatenate([self._play, audio_out.astype(np.float32)])
+            if not self._cv.wait_for(lambda: len(self._rec) >= n, timeout=5 + n / self.fs):
+                raise RuntimeError("PhysicalRoom: no audio from the input device")
+            rec, self._rec = self._rec[:n].copy(), self._rec[n:]
+        return rec

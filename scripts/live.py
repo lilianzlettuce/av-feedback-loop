@@ -108,6 +108,8 @@ def main():
             if not a.physical:   # the simulation has no clock of its own
                 time.sleep(max(0.0, frame_dt - (time.perf_counter() - t0)))
     finally:
+        if a.physical:
+            room.close()
         cap.release()
         cv2.destroyAllWindows()
 

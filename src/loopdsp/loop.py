@@ -96,13 +96,14 @@ def step(state: LoopState, live_frame: np.ndarray | None):
     state.last_mixed = mixed
     return audio_out, state.decoded, state
 
-"""
-    Offline experiment: feed `image` as the camera for `camera_gens` generations (default: all of them), then turn the camera off.
-
-    Returns (frames, audio): frames[g] is the image that went *into* the room at generation g, and audio is the concatenated output stream.
- """
 def run_generations(cfg: LoopConfig, image: np.ndarray, n_gens: int,
                     camera_gens: int | None = None, room=None):
+    """Offline experiment: feed `image` as the camera for `camera_gens`
+    generations (default: all of them), then turn the camera off.
+
+    Returns (frames, audio): frames[g] is the image that went *into* the room
+    at generation g, and audio is the concatenated output stream.
+    """
     camera_gens = n_gens if camera_gens is None else camera_gens
     state = make_state(cfg, room)
     frames, audio = [], []
