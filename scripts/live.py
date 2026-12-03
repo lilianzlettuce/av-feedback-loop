@@ -19,16 +19,15 @@ from loopdsp.loop import make_state, step
 
 WIN = "av-feedback-loop"
 
-
+# Convert webcam frame to grayscale float32 in [0, 1] and downsample to loop shape
 def camera_to_gray(frame_bgr, shape):
     gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
     # INTER_AREA averages blocks of pixels = proper anti-aliased downsampling
     small = cv2.resize(gray, (shape[1], shape[0]), interpolation=cv2.INTER_AREA)
     return small.astype(np.float32) / 255.0
 
-
+# CRT effect: Bicubic upscale + phosphor glow + scanlines + vignette + green tint
 def crt(img, out_w, out_h):
-    """Bicubic upscale + phosphor glow + scanlines + vignette + green tint."""
     big = cv2.resize(img, (out_w, out_h), interpolation=cv2.INTER_CUBIC)
     line_px = out_h / img.shape[0]
     glow = cv2.GaussianBlur(big, (0, 0), line_px * 0.8)
@@ -45,10 +44,10 @@ def main():
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--codec", default="raster", choices=list(codecs.CODECS))
     p.add_argument("--blend", default="crossfade", choices=list(blend.BLENDS))
-    p.add_argument("--camera", type=int, default=0)
+    p.add_argument("--camera", type=int, default=2) # set this to webcam index
     p.add_argument("--physical", action="store_true", help="real speaker + mic")
     p.add_argument("--device", type=int, help="sounddevice device index")
-    p.add_argument("--list-devices", action="store_true")
+    p.add_argument("--list-devices", action="store_true") # use to find the right device index
     p.add_argument("--fullscreen", action="store_true")
     a = p.parse_args()
 

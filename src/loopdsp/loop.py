@@ -22,9 +22,9 @@ from . import codecs as _codecs
 
 @dataclass
 class LoopConfig:
-    fs: int = 48_000
+    fs: int = 48000
     fps: float = 10.0
-    shape: tuple[int, int] = (48, 64)    # (H, W) -> 3072 px
+    shape: tuple[int, int] = (75, 64)    # (H, W) -> 3072 px
     codec: str = "raster"                # key in codecs.CODECS
     blend: str = "crossfade"             # key in blend.BLENDS
     feedback: float = 0.85
@@ -49,12 +49,11 @@ class LoopState:
     pulse: np.ndarray
     decoded: np.ndarray | None = None    # latest image back from the room
     last_mixed: np.ndarray | None = None # latest image sent into the room
-    generation: int = 0
-    blend_state: dict = field(default_factory=dict)
+    generation: int = 0 # number of completed generations
+    blend_state: dict = field(default_factory=dict) # any state the blend function wants to keep between generations
 
-
+# Build a fresh loop. room=None -> SimulatedRoom with default settings
 def make_state(cfg: LoopConfig, room=None) -> LoopState:
-    """Build a fresh loop. room=None -> SimulatedRoom with default settings."""
     pulse = _channel.sync_pulse(cfg.fs, cfg.sync_ms)
     return LoopState(
         cfg=cfg,
@@ -63,13 +62,12 @@ def make_state(cfg: LoopConfig, room=None) -> LoopState:
         pulse=pulse,
     )
 
+"""Run one generation. live_frame=None means no camera input (pure loop).
 
+Returns (audio_out, decoded_img, state). decoded_img is None for the first
+frame or two, while the aligner fills its buffer.
+"""
 def step(state: LoopState, live_frame: np.ndarray | None):
-    """Run one generation. live_frame=None means no camera input (pure loop).
-
-    Returns (audio_out, decoded_img, state). decoded_img is None for the first
-    frame or two, while the aligner fills its buffer.
-    """
     cfg = state.cfg
     encode, decode = _codecs.CODECS[cfg.codec]
 
@@ -96,14 +94,14 @@ def step(state: LoopState, live_frame: np.ndarray | None):
     state.last_mixed = mixed
     return audio_out, state.decoded, state
 
+"""Offline experiment: feed `image` as the camera for `camera_gens`
+generations (default: all of them), then turn the camera off.
+
+Returns (frames, audio): frames[g] is the image that went *into* the room
+at generation g, and audio is the concatenated output stream.
+"""
 def run_generations(cfg: LoopConfig, image: np.ndarray, n_gens: int,
                     camera_gens: int | None = None, room=None):
-    """Offline experiment: feed `image` as the camera for `camera_gens`
-    generations (default: all of them), then turn the camera off.
-
-    Returns (frames, audio): frames[g] is the image that went *into* the room
-    at generation g, and audio is the concatenated output stream.
-    """
     camera_gens = n_gens if camera_gens is None else camera_gens
     state = make_state(cfg, room)
     frames, audio = [], []

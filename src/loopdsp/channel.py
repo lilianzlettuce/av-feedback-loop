@@ -70,20 +70,25 @@ class FrameAligner:
         score = xc / (local * self.energy)
         i = int(np.argmax(score))
         if score[i] < self.threshold:
-            return None
-        g = abs(xc[i]) / self.energy ** 2
-        self.gain = 0.7 * self.gain + 0.3 * max(g, 1e-3)   # smoothed to avoid flicker
-        return i
+            return None, None
+        return i, abs(xc[i]) / self.energy ** 2   # (pulse start, channel gain estimate)
 
     def push(self, audio: np.ndarray) -> list[np.ndarray]:
         self.buf = np.concatenate([self.buf, audio.astype(np.float32)])
         out = []
         while len(self.buf) >= self.F + self.P:
-            start = self._find(self.buf[: self.F])
+            start, g = self._find(self.buf[: self.F])
+            # The pulse can be found anywhere in the first F samples, and a late lock needs
+            # the full frame after it. Without this check the payload is cut short, so
+            # every decoder gets a frame of the wrong length. Wait for more audio; the
+            # same pulse is found again on the next push.
+            if start is not None and start + self.F > len(self.buf):
+                break
             if start is None:
                 start, self.slipped = 0, self.slipped + 1
             else:
                 self.locked += 1
+                self.gain = 0.7 * self.gain + 0.3 * max(g, 1e-3)  # smoothed to avoid flicker
             payload = self.buf[start + self.P: start + self.F]
             out.append(payload / self.gain if self.agc else payload.copy())
             self.buf = self.buf[start + self.F:]

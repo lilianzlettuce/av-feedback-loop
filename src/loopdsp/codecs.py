@@ -16,7 +16,7 @@ import numpy as np
 from scipy.fft import dctn, idctn
 from scipy.signal import hilbert, istft, medfilt, stft
 
-FS = 48_000
+FS = 48000
 HEADROOM = 0.8  # peak level, leaves room for reverb build-up without clipping
 
 
@@ -144,15 +144,15 @@ def zigzag(h: int, w: int) -> list[tuple[int, int]]:
     return sorted(((i, j) for i in range(h) for j in range(w)),
                   key=lambda p: (p[0] + p[1], p[0] if (p[0] + p[1]) % 2 else p[1]))
 
-
-def dct_encode(img, n, keep=256, scale=0.05):
+# Map coefficients directly to 1D array of samples (pulse-amplitude modulation)
+def dct_encode(img, n, keep=2048, scale=0.05):
     C = dctn(img - 0.5, norm="ortho")
     coeffs = np.array([C[i, j] for i, j in zigzag(*img.shape)[:keep]], dtype=np.float32)
     x = np.repeat(coeffs * scale, n // keep)
     return np.clip(fit_length(x, n), -1, 1)
 
 
-def dct_decode(audio, shape, keep=256, scale=0.05):
+def dct_decode(audio, shape, keep=2048, scale=0.05):
     spc = len(audio) // keep
     x = fit_length(audio, spc * keep)
     # average each hold period = matched filter for a rectangular pulse
@@ -162,6 +162,119 @@ def dct_decode(audio, shape, keep=256, scale=0.05):
         C[i, j] = c
     return _clip01(idctn(C, norm="ortho") + 0.5)
 
+from functools import lru_cache
+
+@lru_cache(maxsize=None)
+def zigzag_idx(h: int, w: int) -> tuple[np.ndarray, np.ndarray]:
+    order = sorted(((i, j) for i in range(h) for j in range(w)),
+                   key=lambda p: (p[0] + p[1], p[0] if (p[0] + p[1]) % 2 else p[1]))
+    ii, jj = np.array(order).T
+    return ii, jj
+
+
+def coef_weights(ii, jj):
+    # rough typical size per coefficient: natural images fall off ~1/frequency
+    # better: measure mean |C| per zigzag index over some webcam frames
+    return 1.0 / (1.0 + ii + jj)
+
+'''
+def dct_encode(img, n, keep=256, scale=0.5):
+    h, w = img.shape
+    if keep > n:
+        raise ValueError(f"keep={keep} needs at least {keep} samples, got n={n}")
+    ii, jj = (a[:keep] for a in zigzag_idx(h, w))
+    C = dctn(img - 0.5, norm="ortho") / np.sqrt(h * w)    # DC = mean - 0.5 at any resolution
+    c = C[ii, jj] / coef_weights(ii, jj)                   # even out dynamic range
+    x = np.repeat((c * scale).astype(np.float32), n // keep)
+    return fit_length(x, n)       # no hard clip; leave peaks to the Limiter or use np.tanh
+
+def dct_decode(audio, shape, keep=256, scale=0.5):
+    h, w = shape
+    spc = len(audio) // keep
+    c = audio[: spc * keep].reshape(keep, spc).mean(axis=1)   # matched filter
+    ii, jj = (a[:keep] for a in zigzag_idx(h, w))
+    C = np.zeros(shape, np.float32)
+    C[ii, jj] = c / scale * coef_weights(ii, jj) * np.sqrt(h * w)
+    return idctn(C, norm="ortho") + 0.5     # unclipped; clip only when displaying
+'''
+
+"""FFT bin index for each carrier, lowest DCT coefficient on the lowest pitch.
+
+Parameters
+----------
+n : frame length in samples (bin spacing is fs / n Hz)
+keep : number of carriers (= DCT coefficients)
+fs : sample rate, Hz
+f_low, f_high : band the carriers are spread over, Hz
+
+Returns
+-------
+int array of `keep` distinct bin indices
+"""
+def _ofdm_bins(n, keep, fs, f_low, f_high):
+    bins = np.round(np.linspace(f_low, f_high, keep) * n / fs).astype(int)
+    if len(np.unique(bins)) < keep:
+        raise ValueError(
+            f"{keep} carriers don't fit in {f_low:.0f}-{f_high:.0f} Hz with n={n} "
+            f"(bin spacing {fs / n:.1f} Hz); widen the band or lower keep"
+        )
+    return bins
+
+"""Encode an image as `keep` simultaneous carriers, one per DCT coefficient.
+
+Parameters
+----------
+img : (H, W) float32 image in [0, 1]
+n : output length in samples (one frame)
+keep : number of zig-zag DCT coefficients / carriers
+scale : amplitude of a carrier per unit of (weighted) coefficient
+fs : sample rate, Hz
+f_low, f_high : frequency of the first / last carrier, Hz
+
+Returns
+-------
+(n,) float32 audio
+"""
+def ofdm_encode(img, n, keep=256, scale=0.1, fs=FS, f_low=300.0, f_high=6000.0):
+    h, w = img.shape
+    ii, jj = (a[:keep] for a in zigzag_idx(h, w))
+    C = dctn(img - 0.5, norm="ortho") / np.sqrt(h * w)  # same normalization as dct_encode
+    c = C[ii, jj] / coef_weights(ii, jj)                 # even out the dynamic range
+
+    # irfft turns bin value X[k] into a cosine of amplitude 2|X[k]|/n,
+    # so writing scale*c*n/2 gives a carrier of amplitude scale*c.
+    # A real value means phase 0 (c > 0) or pi (c < 0): the sign rides on the phase.
+    X = np.zeros(n // 2 + 1, dtype=np.complex128)
+    X[_ofdm_bins(n, keep, fs, f_low, f_high)] = scale * c * n / 2
+    audio = np.fft.irfft(X, n=n)
+    # Fixed scale instead of per-frame peak normalization, so overall brightness
+    # survives the trip. No hard clip; peaks are left to the limiter as in dct_encode.
+    return audio.astype(np.float32)
+
+"""Decode by reading each carrier's bin from the FFT of the frame.
+
+Parameters
+----------
+audio : (n,) received frame, n samples (same n the encoder used)
+shape : (H, W) of the output image
+keep, scale, fs, f_low, f_high : must match ofdm_encode
+
+Returns
+-------
+(H, W) float32 image, unclipped (clip only when displaying)
+"""
+def ofdm_decode(audio, shape, keep=256, scale=0.1, fs=FS, f_low=300.0, f_high=6000.0):
+    h, w = shape
+    n = len(audio)
+    X = np.fft.rfft(audio)
+    # Re(X) projects each bin onto a phase-0 cosine: the matched filter for that carrier.
+    # Positive -> phase near 0, negative -> near pi; the cosine of any phase error
+    # shrinks the coefficient instead of flipping it outright (graceful, not a cliff).
+    c = X[_ofdm_bins(n, keep, fs, f_low, f_high)].real * 2 / n / scale
+    ii, jj = (a[:keep] for a in zigzag_idx(h, w))
+    C = np.zeros(shape, np.float32)
+    C[ii, jj] = c * coef_weights(ii, jj) * np.sqrt(h * w)
+    return (idctn(C, norm="ortho") + 0.5).astype(np.float32)
 
 # Registry: maps name -> (encode, decode)
 CODECS = {
@@ -169,6 +282,7 @@ CODECS = {
     "fm": (fm_encode, fm_decode),
     "spectrogram": (spectrogram_encode, spectrogram_decode),
     "dct": (dct_encode, dct_decode),
+    "ofdm": (ofdm_encode, ofdm_decode),
 }
 
 
