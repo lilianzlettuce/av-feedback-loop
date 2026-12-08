@@ -67,6 +67,25 @@ class SpeakerMonitor:
         self.stream.stop()
         self.stream.close()
 
+# Try one camera index with the macOS AVFoundation backend
+def open_camera(index):
+    cap = cv2.VideoCapture(index, cv2.CAP_AVFOUNDATION)
+    if cap.isOpened() and cap.read()[0]:
+        return cap
+    cap.release()
+    return None
+
+
+# List the cameras OpenCV can open right now, with their frame size
+def list_cameras(max_index=6):
+    for index in range(max_index):
+        cap = open_camera(index)
+        if cap is not None:
+            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            print(f"  camera {index}: {width}x{height}")
+            cap.release()
+
 # Convert webcam frame to grayscale float32 in [0, 1] and downsample to loop shape
 def camera_to_gray(frame_bgr, shape):
     gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
@@ -116,8 +135,12 @@ def main():
     p.add_argument("--device", type=int, help="sounddevice device index")
     p.add_argument("--list-devices", action="store_true") # use to find the right device index
     p.add_argument("--fullscreen", action="store_true")
+    p.add_argument("--list-cameras", action="store_true")  # find the right --camera index
     a = p.parse_args()
 
+    if a.list_cameras:
+        list_cameras()
+        return
     if a.list_devices:
         import sounddevice as sd
         print(sd.query_devices())
@@ -132,9 +155,14 @@ def main():
     # PhysicalRoom already plays through the speaker; the simulation needs its own output
     monitor = None if a.physical or a.mute else SpeakerMonitor(cfg.fs, cfg.frame_len, a.device)
 
-    cap = cv2.VideoCapture(a.camera)
-    if not cap.isOpened():
-        raise SystemExit(f"could not open camera {a.camera}")
+    cap = open_camera(a.camera)
+    if cap is None:
+        # Indices shift when Continuity Camera / USB cams come and go: fall back to camera 0
+        print(f"camera {a.camera} not available, falling back to camera 0 "
+              f"(run --list-cameras to see what's connected)")
+        cap = open_camera(0)
+    if cap is None:
+        raise SystemExit("could not open any camera")
     cv2.namedWindow(WIN, cv2.WINDOW_NORMAL)
     if a.fullscreen:
         cv2.setWindowProperty(WIN, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
@@ -154,7 +182,8 @@ def main():
                 monitor.play(audio_out)                # blocks ~1 frame: the sound card sets the pace
 
             show = state.last_mixed
-            view = crt(show, 960, 720) if use_crt else plain(show, 960, 720)
+            cam_w, cam_h = 960, 720 # 1280, 700
+            view = crt(show, cam_w, cam_h) if use_crt else plain(show, cfg.shape[1], cfg.shape[0])
             mode = "color" if cfg.color else "gray"
             cv2.putText(view, f"{cfg.codec} ({mode}) | {cfg.blend} | fb {cfg.feedback:.2f}",
                         (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 255, 200), 1)

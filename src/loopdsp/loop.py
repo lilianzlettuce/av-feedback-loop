@@ -25,7 +25,7 @@ from . import img_codecs as _codecs
 class LoopConfig:
     fs: int = 48000
     fps: float = 10.0
-    shape: tuple[int, int] = (64, 75)    # (H, W) -> 3072 px
+    shape: tuple[int, int] = (256, 256)    # (H, W) -> 3072 px (960, 720)
     codec: str = "raster"                # key in img_codecs.CODECS (or color_codecs.COLOR_CODECS)
     color: bool = False                  # True -> RGB images (H, W, 3) via color_codecs
     blend: str = "crossfade"             # key in blend.BLENDS
