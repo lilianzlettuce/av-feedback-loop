@@ -4,8 +4,9 @@ Combines decoded image (from audio loop) with live camera frame
 General function signature:
     fn(camera, decoded, feedback, state) -> mixed image
 
-feedback = 0  camera only (no loop)
-feedback = 1  loop only (room gradually replaces the image with its own resonances)
+feedback: determines how much each source contributes to the output
+    feedback = 0  camera only (no loop, normal video)
+    feedback = 1  decoded image loop only (no new camera input)
 
 decay < 1 (applied in loop.step) slowly drains the loop's energy -> with no new input it fades rather than locking onto a fixed pattern
 """

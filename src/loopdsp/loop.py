@@ -25,7 +25,7 @@ from . import img_codecs as _codecs
 class LoopConfig:
     fs: int = 48000
     fps: float = 10.0
-    shape: tuple[int, int] = (256, 256)    # (H, W) -> 3072 px (960, 720)
+    shape: tuple[int, int] = (64, 75)    # (H, W) -> 3072 px (960, 720)
     codec: str = "raster"                # key in img_codecs.CODECS (or color_codecs.COLOR_CODECS)
     color: bool = False                  # True -> RGB images (H, W, 3) via color_codecs
     blend: str = "crossfade"             # key in blend.BLENDS
@@ -72,12 +72,12 @@ def make_state(cfg: LoopConfig, room=None) -> LoopState:
         pulse=pulse,
     )
 
-"""Run one generation. live_frame=None means no camera input (pure loop).
-
-Returns (audio_out, decoded_img, state). decoded_img is None for the first
-frame or two, while the aligner fills its buffer.
-"""
 def step(state: LoopState, live_frame: np.ndarray | None):
+    """Run one generation. live_frame=None means no camera input (pure loop).
+
+    Returns (audio_out, decoded_img, state). decoded_img is None for the first
+    frame or two, while the aligner fills its buffer.
+    """
     cfg = state.cfg
     if cfg.codec not in cfg.codecs:
         mode = "color" if cfg.color else "grayscale"
@@ -107,15 +107,15 @@ def step(state: LoopState, live_frame: np.ndarray | None):
     state.last_mixed = mixed
     return audio_out, state.decoded, state
 
-"""Offline experiment: feed `image` as the camera for `camera_gens`
-generations (default: all of them), then turn the camera off.
-`image` is (H, W) grayscale, or (H, W, 3) RGB when cfg.color is True.
-
-Returns (frames, audio): frames[g] is the image that went *into* the room
-at generation g, and audio is the concatenated output stream.
-"""
 def run_generations(cfg: LoopConfig, image: np.ndarray, n_gens: int,
                     camera_gens: int | None = None, room=None):
+    """Offline experiment: feed `image` as the camera for `camera_gens`
+    generations (default: all of them), then turn the camera off.
+    `image` is (H, W) grayscale, or (H, W, 3) RGB when cfg.color is True.
+
+    Returns (frames, audio): frames[g] is the image that went *into* the room
+    at generation g, and audio is the concatenated output stream.
+    """
     camera_gens = n_gens if camera_gens is None else camera_gens
     state = make_state(cfg, room)
     frames, audio = [], []

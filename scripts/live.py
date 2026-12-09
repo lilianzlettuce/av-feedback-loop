@@ -25,8 +25,7 @@ WIN = "av-feedback-loop"
 class SpeakerMonitor:
     """Plays the loop's audio on the speakers when the room is simulated.
 
-    SimulatedRoom is just math, so without this nothing is heard. An OutputStream
-    callback (PortAudio's thread) drains a play queue; play() appends a frame, then
+    An OutputStream callback (PortAudio's thread) drains a play queue; play() appends a frame, then
     waits until at most `lead` samples are still queued. That lets the sound card's
     clock pace the loop (as PhysicalRoom does): the queue never runs dry (gaps) or
     grows (latency creeping up), which time.sleep alone can't guarantee.
@@ -129,11 +128,15 @@ def main():
     p.add_argument("--codec", default="raster", choices=list(img_codecs.CODECS))
     p.add_argument("--blend", default="crossfade", choices=list(blend.BLENDS))
     p.add_argument("--color", action="store_true", help="RGB loop (color_codecs)")
-    p.add_argument("--camera", type=int, default=2) # set this to webcam index
+    p.add_argument("--camera", type=int, default=1) # set this to webcam index
     p.add_argument("--physical", action="store_true", help="real speaker + mic")
     p.add_argument("--mute", action="store_true", help="simulated room: don't play the audio")
-    p.add_argument("--device", type=int, help="sounddevice device index")
+
     p.add_argument("--list-devices", action="store_true") # use to find the right device index
+    p.add_argument("--device", type=int, help="sounddevice device index (input and output)")
+    p.add_argument("--mic", type=int, help="mic index (overrides --device for input)")
+    p.add_argument("--speaker", type=int, help="speaker index (overrides --device for output)")
+
     p.add_argument("--fullscreen", action="store_true")
     p.add_argument("--list-cameras", action="store_true")  # find the right --camera index
     a = p.parse_args()
@@ -149,11 +152,17 @@ def main():
         p.error(f"--codec {a.codec} has no color version; "
                 f"choose from {list(color_codecs.COLOR_CODECS)}")
 
+    # Set up stream devices (mic input, speaker output)
+    # None for either side -> use system default
+    mic = a.mic if a.mic is not None else a.device
+    speaker = a.speaker if a.speaker is not None else a.device
+    device_pair = (mic, speaker)
+
+    # Initialize loop's configuration and state, and the room (simulated or physical)
     cfg = LoopConfig(codec=a.codec, blend=a.blend, color=a.color)
-    room = PhysicalRoom(cfg.fs, a.device) if a.physical else SimulatedRoom(cfg.fs)
-    state = make_state(cfg, room)
-    # PhysicalRoom already plays through the speaker; the simulation needs its own output
-    monitor = None if a.physical or a.mute else SpeakerMonitor(cfg.fs, cfg.frame_len, a.device)
+    room = PhysicalRoom(cfg.fs, device_pair) if a.physical else SimulatedRoom(cfg.fs)
+    monitor = None if a.physical or a.mute else SpeakerMonitor(cfg.fs, cfg.frame_len, speaker) # simulation output
+    state = make_state(cfg, room) # holds loop's state between generations
 
     cap = open_camera(a.camera)
     if cap is None:
@@ -172,8 +181,10 @@ def main():
     use_crt, frame_dt = True, 1.0 / cfg.fps
     print(f"{cfg.shape[1]}x{cfg.shape[0]} @ {cfg.fps} fps, {cfg.frame_len} samples/frame")
 
+    # Main loop: read camera, run one generation, show result
     try:
         while True:
+            # Read from camera and process
             t0 = time.perf_counter()
             ok, frame = cap.read()
             live = camera_to_image(frame, cfg.shape) if ok else None
@@ -181,6 +192,7 @@ def main():
             if monitor is not None:
                 monitor.play(audio_out)                # blocks ~1 frame: the sound card sets the pace
 
+            # Display the result
             show = state.last_mixed
             cam_w, cam_h = 960, 720 # 1280, 700
             view = crt(show, cam_w, cam_h) if use_crt else plain(show, cfg.shape[1], cfg.shape[0])
@@ -189,20 +201,27 @@ def main():
                         (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 255, 200), 1)
             cv2.imshow(WIN, view)
 
+            # Handle keypresses: quit, codec, blend, feedback, CRT, fullscreen
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
             if ord("1") <= key < ord("1") + len(codec_names):
+                # Switch codec (1-5 for grayscale, 1-4 for color)
                 cfg.codec = codec_names[key - ord("1")]
             elif key == ord("b"):
+                # Cycle through blend functions
                 cfg.blend = blend_names[(blend_names.index(cfg.blend) + 1) % len(blend_names)]
             elif key in (ord("+"), ord("=")):
+                # Increase feedback (loop contribution) by 0.05, up to 1.0
                 cfg.feedback = min(1.0, cfg.feedback + 0.05)
             elif key == ord("-"):
+                # Decrease feedback
                 cfg.feedback = max(0.0, cfg.feedback - 0.05)
             elif key == ord("c"):
+                # Toggle CRT effect
                 use_crt = not use_crt
             elif key == ord("f"):
+                # Toggle fullscreen
                 full = cv2.getWindowProperty(WIN, cv2.WND_PROP_FULLSCREEN)
                 cv2.setWindowProperty(WIN, cv2.WND_PROP_FULLSCREEN,
                                       cv2.WINDOW_NORMAL if full else cv2.WINDOW_FULLSCREEN)
@@ -210,6 +229,7 @@ def main():
             if not a.physical and monitor is None:   # muted simulation has no clock of its own
                 time.sleep(max(0.0, frame_dt - (time.perf_counter() - t0)))
     finally:
+        # Clean up: close room, monitor, camera, and OpenCV window
         if a.physical:
             room.close()
         if monitor is not None:
