@@ -24,11 +24,15 @@ def lighten(camera, decoded, feedback, state=None):
 # Camera feed shows through only where it changed since the last frame
 # A still room overtaken by loop -> slowly dissolves. Movement repaints parts of the image
 def motion_gated(camera, decoded, feedback, state):
+    # Get previous frame from state
     prev = state.get("prev_camera", camera)
     state["prev_camera"] = camera
-    motion = np.clip(np.abs(camera - prev) * 8.0, 0, 1)
-    w = np.clip((1 - feedback) + motion, 0, 1)
-    return w * camera + (1 - w) * decoded
+
+    # Calculate motion mask, camera weight, blend imgs
+    gain = 8.0 # amplifies motion
+    motion = np.clip(np.abs(camera - prev) * gain, 0, 1) # absolute difference between frames
+    cam_weight = np.clip((1 - feedback) + motion, 0, 1) # camera weight -> (increases with more motion, decreases with more feedback)
+    return cam_weight * camera + (1 - cam_weight) * decoded
 
 # Map names to functions
 BLENDS = {"crossfade": crossfade, "lighten": lighten, "motion": motion_gated}

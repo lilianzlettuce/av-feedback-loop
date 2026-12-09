@@ -164,6 +164,7 @@ def main():
     monitor = None if a.physical or a.mute else SpeakerMonitor(cfg.fs, cfg.frame_len, speaker) # simulation output
     state = make_state(cfg, room) # holds loop's state between generations
 
+    # Open camera and create fullscreen window for live view
     cap = open_camera(a.camera)
     if cap is None:
         # Indices shift when Continuity Camera / USB cams come and go: fall back to camera 0
@@ -185,17 +186,26 @@ def main():
     try:
         while True:
             # Read from camera and process
-            t0 = time.perf_counter()
+            t0 = time.perf_counter() # measure how long generation took (to pace loop when muted)
             ok, frame = cap.read()
+            if ok and state.generation == 0: # first frame -> print the camera's native resolution
+                frame_h, frame_w = frame.shape[:2]
+                print(f"Default frame dimensions: {frame_w}x{frame_h}") # 1280x720
+
+            # Convert camera frame to color/grayscale and loop img shape 
             live = camera_to_image(frame, cfg.shape) if ok else None
-            audio_out, _, state = step(state, live)    # PhysicalRoom blocks ~1 frame: sets the pace
+
+            # Run one generation of loop
+            audio_out, _, state = step(state, live)
+
+            # Simulation output: play audio 
             if monitor is not None:
                 monitor.play(audio_out)                # blocks ~1 frame: the sound card sets the pace
 
             # Display the result
             show = state.last_mixed
-            cam_w, cam_h = 960, 720 # 1280, 700
-            view = crt(show, cam_w, cam_h) if use_crt else plain(show, cfg.shape[1], cfg.shape[0])
+            display_w, display_h = 960, 720 # 1280, 700 # upscale to display res
+            view = crt(show, display_w, display_h) if use_crt else plain(show, cfg.shape[1], cfg.shape[0])
             mode = "color" if cfg.color else "gray"
             cv2.putText(view, f"{cfg.codec} ({mode}) | {cfg.blend} | fb {cfg.feedback:.2f}",
                         (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 255, 200), 1)

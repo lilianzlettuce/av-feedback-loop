@@ -99,6 +99,7 @@ def step(state: LoopState, live_frame: np.ndarray | None):
     # through the room
     audio_in = state.room.process(audio_out)
 
+    # Update new decoded image from room
     # find frames, audio -> image (decode takes (H, W); color decoders add the 3 channels)
     for payload in state.aligner.push(audio_in):
         state.decoded = decode(payload, cfg.shape)

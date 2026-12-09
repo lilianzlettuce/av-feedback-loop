@@ -285,6 +285,7 @@ class PhysicalRoom:
     def __exit__(self, *exc):
         self.close()
 
+    # Process one frame of audio_out through the physical room and return the recorded audio_in
     def process(self, audio_out: np.ndarray) -> np.ndarray:
         n = len(audio_out)
         if self.stream is None:
