@@ -224,10 +224,6 @@ class PhysicalRoom:
     drains a play queue to the speaker and appends mic samples to a record
     queue; process() feeds the first and blocks on the second.
 
-    process(audio_out) queues the frame for playback, then waits until
-    len(audio_out) recorded samples are available and returns them. Because
-    the stream runs on the sound card's clock, this sets the loop's pace.
-
     `prefill` samples of silence are queued before the first frame, so the
     speaker always has that much audio in hand while the next generation is
     being computed. Default: one frame (set on the first call). If a generation
@@ -286,6 +282,10 @@ class PhysicalRoom:
         self.close()
 
     # Process one frame of audio_out through the physical room and return the recorded audio_in
+    ''' process(audio_out) queues the frame for playback, then waits until
+        len(audio_out) recorded samples are available and returns them. Because
+        the stream runs on the sound card's clock, this sets the loop's pace.
+    '''
     def process(self, audio_out: np.ndarray) -> np.ndarray:
         n = len(audio_out)
         if self.stream is None:
